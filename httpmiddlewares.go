@@ -1,44 +1,114 @@
 package main
 
 import (
-	"github.com/Southclaws/swirl/memory"
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
-
-	"github.com/Southclaws/swirl"
 )
 
-func rateLimitMiddleware(next http.Handler, period time.Duration, limit int) http.Handler {
-	ratelimiter := swirl.New(memory.New(), limit, period, period/10)
+// rateLimiter is a sliding window rate limiter: for every key (IP address)
+// at most limit requests are allowed inside any period-long window.
+//
+// It is safe for concurrent use. It intentionally does not use an external
+// store: the previous implementation (swirl + its in-memory store) shared one
+// map between goroutines without locking, which crashed the whole game server
+// with "concurrent map read and map write" under parallel downloads.
+type rateLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	period  time.Duration
+	windows map[string][]time.Time
+	lastGC  time.Time
+}
 
+func newRateLimiter(limit int, period time.Duration) *rateLimiter {
+	return &rateLimiter{
+		limit:   limit,
+		period:  period,
+		windows: make(map[string][]time.Time),
+		lastGC:  time.Now(),
+	}
+}
+
+// Allow reports whether a request from key is allowed. If it is not,
+// retryAfter tells how long the caller should wait before the next try.
+func (l *rateLimiter) Allow(key string) (bool, time.Duration) {
+	now := time.Now()
+	threshold := now.Add(-l.period)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.gcLocked(now)
+
+	hits := l.windows[key]
+
+	// Drop timestamps that left the sliding window.
+	expired := 0
+	for expired < len(hits) && !hits[expired].After(threshold) {
+		expired++
+	}
+	hits = hits[expired:]
+
+	if len(hits) >= l.limit {
+		retryAfter := hits[0].Add(l.period).Sub(now)
+		l.windows[key] = hits
+
+		return false, retryAfter
+	}
+
+	l.windows[key] = append(hits, now)
+
+	return true, 0
+}
+
+// gcLocked drops IPs that had no requests during the last period so the map
+// does not grow forever. Must be called with l.mu held.
+func (l *rateLimiter) gcLocked(now time.Time) {
+	if now.Sub(l.lastGC) < l.period {
+		return
+	}
+
+	l.lastGC = now
+	threshold := now.Add(-l.period)
+
+	for key, hits := range l.windows {
+		if len(hits) == 0 || !hits[len(hits)-1].After(threshold) {
+			delete(l.windows, key)
+		}
+	}
+}
+
+func rateLimitMiddleware(next http.Handler, limiter *rateLimiter) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-
 		ip, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil {
-			slog.Error("Failed to split remote address", "error", err)
-
-			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
-			return
+			// Never fail the request because of the limiter.
+			ip = r.RemoteAddr
 		}
 
-		status, allowed, err := ratelimiter.Increment(ctx, ip, 1)
-		if err != nil {
-			slog.Error("Failed to increment ratelimit", "error", err)
-
-			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
-			return
-		}
-
+		allowed, retryAfter := limiter.Allow(ip)
 		if !allowed {
-			slog.Info("Rate limit exceeded", "ip", ip, "status", status)
+			seconds := int64(retryAfter / time.Second)
+			if retryAfter%time.Second != 0 {
+				seconds++
+			}
+			if seconds < 1 {
+				seconds = 1
+			}
 
-			w.Header().Set("Retry-After", status.Reset.UTC().Format(time.RFC1123))
+			slog.Info("Rate limit exceeded",
+				"ip", ip,
+				"retry_after", seconds,
+			)
 
+			w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
 			http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+
 			return
 		}
 

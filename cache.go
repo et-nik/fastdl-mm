@@ -16,14 +16,21 @@ type CacheFile struct {
 }
 
 type cacheItem struct {
-	Key   string
-	Value *CacheFile
+	key   string
+	value *CacheFile
 }
 
+// MRUCache is a size-bounded LRU cache.
+//
+// It is safe for concurrent use: net/http serves every request in its own
+// goroutine, so Put/Get are called from many goroutines at once. A single
+// mutex guards the map, the list and the total size - they form one
+// consistent data structure and can not be protected separately.
 type MRUCache struct {
+	mu       sync.Mutex
 	capacity int64
 	size     int64
-	items    sync.Map // string -> *list.Element
+	items    map[string]*list.Element
 	order    *list.List
 }
 
@@ -34,88 +41,81 @@ func NewMRUCache(capacity int64) *MRUCache {
 
 	return &MRUCache{
 		capacity: capacity,
-		size:     0,
+		items:    make(map[string]*list.Element),
 		order:    list.New(),
 	}
 }
 
+// Put stores the file in the cache. Files bigger than the whole cache
+// capacity are not cached at all.
 func (cache *MRUCache) Put(key string, value *CacheFile) {
-	if value.FileInfo.Size() > cache.capacity {
+	if value == nil || value.FileInfo == nil {
 		return
 	}
 
-	if element, exists := cache.items.Load(key); exists {
-		cache.order.MoveToFront(element.(*list.Element))
-		cache.evictIfNeeded()
+	size := value.FileInfo.Size()
+	if size > cache.capacity {
+		return
+	}
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
+	if element, exists := cache.items[key]; exists {
+		item := element.Value.(*cacheItem)
+		cache.size += size - item.value.FileInfo.Size()
+		item.value = value
+		cache.order.MoveToFront(element)
+		cache.evictLocked()
 
 		return
 	}
 
-	item := &cacheItem{Key: key, Value: value}
-	element := cache.order.PushFront(item)
-	cache.items.Store(key, element)
-	cache.size += value.FileInfo.Size()
+	element := cache.order.PushFront(&cacheItem{key: key, value: value})
+	cache.items[key] = element
+	cache.size += size
 
-	cache.evictIfNeeded()
+	cache.evictLocked()
 }
 
 func (cache *MRUCache) Exists(key string) bool {
-	_, exists := cache.items.Load(key)
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
+	_, exists := cache.items[key]
 
 	return exists
 }
 
 func (cache *MRUCache) Get(key string) (*CacheFile, bool) {
-	if element, exists := cache.items.Load(key); exists {
-		cache.order.MoveToFront(element.(*list.Element))
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 
-		return element.(*list.Element).Value.(*cacheItem).Value, true
+	element, exists := cache.items[key]
+	if !exists {
+		return nil, false
 	}
 
-	return nil, false
+	cache.order.MoveToFront(element)
+
+	return element.Value.(*cacheItem).value, true
 }
 
-func (cache *MRUCache) Open(key string) (fs.File, error) {
-	if file, exists := cache.Get(key); exists {
-		return NewVirtualFile(file.Contents, file.FileInfo), nil
-	}
-
-	return nil, fs.ErrNotExist
-}
-
-func (cache *MRUCache) evictIfNeeded() {
+// evictLocked removes least recently used items until the cache fits
+// into its capacity. Must be called with cache.mu held.
+func (cache *MRUCache) evictLocked() {
 	for cache.size > cache.capacity {
 		element := cache.order.Back()
 		if element == nil {
-			break
+			cache.size = 0
+
+			return
 		}
-		item := element.Value.(*cacheItem)
-		cache.size -= item.Value.FileInfo.Size()
-		cache.items.Delete(item.Key)
+
 		cache.order.Remove(element)
+
+		item := element.Value.(*cacheItem)
+		delete(cache.items, item.key)
+		cache.size -= item.value.FileInfo.Size()
 	}
-}
-
-type VirtualFile struct {
-	Contents []byte
-	FileInfo fs.FileInfo
-}
-
-func NewVirtualFile(contents []byte, fileInfo fs.FileInfo) *VirtualFile {
-	return &VirtualFile{
-		Contents: contents,
-		FileInfo: fileInfo,
-	}
-}
-
-func (f *VirtualFile) Read(p []byte) (n int, err error) {
-	return copy(p, f.Contents), nil
-}
-
-func (f *VirtualFile) Close() error {
-	return nil
-}
-
-func (f *VirtualFile) Stat() (fs.FileInfo, error) {
-	return f.FileInfo, nil
 }

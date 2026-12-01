@@ -109,12 +109,14 @@ allowedPaths:
 #  - 172.12.132.1-172.12.132.20
 
 # Rate limiting for IP addresses.
+# Each rule: at most `limit` requests per `period` from a single IP.
+# A request must pass every rule, otherwise 429 is returned and the CS client
+# marks the file as "could not be downloaded", so keep the values generous.
+# Comment the whole block out to disable rate limiting (recommended default).
 rateLimits:
-
-  - limit: 5
+  - limit: 60
     period: 1s
-    
-  - limit: 100
+  - limit: 1500
     period: 1m
 ```
 
@@ -196,30 +198,57 @@ Example values IPv6:
 
 #### rateLimits
 
-Rate limiting for IP addresses. 
-You can specify multiple rate limits.
-The plugin can block IP addresses that download files too often.
+Sliding-window rate limiting per client IP address. Disabled when the block is
+absent or empty.
 
-Example 1. Limit 5 requests per second per IP (5 rps per IP):
+Every entry is a rule: at most `limit` requests inside any `period`-long
+window for one IP. When several rules are set, a request must satisfy all of
+them. Rules are counted independently per IP, so one noisy client does not
+affect the others.
+
 ```yaml
 rateLimits:
-  - limit: 5
+  - limit: 60
     period: 1s
-```
-
-Example 2. Limit 100 requests per minute per IP (100 rpm per IP):
-```yaml
-rateLimits:
-  - limit: 100
+  - limit: 1500
     period: 1m
 ```
 
-Example 3. Two rate limits. 100 rpm and 5 rps per IP:
-```yaml
-rateLimits:
-  - limit: 5
-    period: 1s
-    
-  - limit: 100
-    period: 1m
-```
+`period` is a Go duration (`500ms`, `1s`, `1m`, `1h`), `limit` must be positive.
+A rule with `limit: 0` or an unparsable period is skipped and a warning is
+written to the server log.
+
+Things to keep in mind:
+
+- **Every HTTP request counts** — files, autoindex pages, 404s, retries.
+  A CS 1.6 client downloads files one by one, but one join can produce
+  50-200 requests, so low limits do not protect the server, they break
+  downloads: the client gets `429` and shows "could not be downloaded".
+  This looks exactly like "some models do not load".
+- **The key is the TCP peer IP** (`r.RemoteAddr`). Players behind one NAT
+  (LAN, cyber cafe) share a single counter. If FastDL is published through
+  nginx/CDN (`customDownloadURL`), all requests arrive from the proxy IP —
+  keep rate limiting disabled in that case, otherwise every player is
+  throttled at once.
+- **The limit is exact**: `limit: 60, period: 1s` allows 60 requests per
+  second, the 61st gets `429` with a `Retry-After` header in seconds.
+- **Self-check**: request the same file more than `limit` times per period
+  from one host and look for `429` in the output, plus `Rate limit exceeded`
+  in the server log:
+  ```bash
+  for i in $(seq 1 100); do
+    curl -s -o /dev/null -w '%{http_code}\n' http://IP:PORT/models/player/some.mdl
+  done | sort | uniq -c
+  ```
+
+Suggested starting values:
+
+| Scenario | Rules |
+| --- | --- |
+| Small server, no NAT, model downloads are the priority | `60/1s` + `1500/1m` |
+| Medium server | `100/1s` + `3000/1m` |
+| Big server or cyber cafe behind NAT | `200/1s` + `10000/1m` |
+| Strict anti-leech, may break joins | `20/1s` + `300/1m` |
+
+If players see 429 during a normal join, raise the limits or remove the block
+entirely — for a game server the safest default is no rate limiting at all.
