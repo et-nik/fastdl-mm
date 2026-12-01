@@ -31,22 +31,22 @@ type ConfigHTTP struct {
 	WriteTimeout ConfigTimeout `yaml:"writeTimeout"`
 }
 
+// ConfigRateLimit is one rate limit rule: at most Limit requests per Period
+// for a single IP address. The fields must be exported, otherwise
+// gopkg.in/yaml.v3 silently skips them and the rule never works.
 type ConfigRateLimit struct {
-	period string `yaml:"period"`
-	limit  int    `yaml:"limit"`
+	Period string `yaml:"period"`
+	Limit  int    `yaml:"limit"`
 }
 
-func (c ConfigRateLimit) Period() time.Duration {
-	d, err := time.ParseDuration(c.period)
+// Duration parses Period, e.g. "500ms", "1s", "1m", "1h".
+func (c ConfigRateLimit) Duration() time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(c.Period))
 	if err != nil {
 		return 0
 	}
 
 	return d
-}
-
-func (c ConfigRateLimit) Limit() int {
-	return c.limit
 }
 
 type ConfigTimeout string

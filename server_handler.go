@@ -1,13 +1,15 @@
 package main
 
 import (
-	"github.com/et-nik/fastdl-mm/template"
+	"bytes"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/et-nik/fastdl-mm/template"
 )
 
 type fileHandler struct {
@@ -83,10 +85,17 @@ func (h *fileHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestedPath := filepath.Clean(r.URL.Path)
 	fullPath := filepath.Join(h.baseDir, requestedPath)
 
-	if h.fileCache.Exists(fullPath) {
-		// Serve cached file.
-
-		http.ServeFileFS(w, r, h.fileCache, fullPath)
+	// Serve from cache. http.ServeContent (unlike http.ServeFileFS with the
+	// old VirtualFile) needs an io.ReadSeeker: bytes.Reader is one, so Range
+	// requests and Content-Type sniffing work as expected.
+	if cached, ok := h.fileCache.Get(fullPath); ok {
+		http.ServeContent(
+			w,
+			r,
+			cached.FileInfo.Name(),
+			cached.FileInfo.ModTime(),
+			bytes.NewReader(cached.Contents),
+		)
 
 		return
 	}
@@ -110,21 +119,19 @@ func (h *fileHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !h.fileCache.Exists(fullPath) {
-		contents, err := os.ReadFile(fullPath)
-		if err != nil {
-			http.Error(w, "Failed to read file", http.StatusInternalServerError)
+	contents, err := os.ReadFile(fullPath)
+	if err != nil {
+		http.Error(w, "Failed to read file", http.StatusInternalServerError)
 
-			return
-		}
-
-		h.fileCache.Put(fullPath, &CacheFile{
-			Contents: contents,
-			FileInfo: info,
-		})
+		return
 	}
 
-	http.ServeFile(w, r, fullPath)
+	h.fileCache.Put(fullPath, &CacheFile{
+		Contents: contents,
+		FileInfo: info,
+	})
+
+	http.ServeContent(w, r, info.Name(), info.ModTime(), bytes.NewReader(contents))
 }
 
 func (h *fileHandler) serveDirInfo(w http.ResponseWriter, r *http.Request, requestedPath, fullPath string) {
@@ -196,11 +203,7 @@ func (h *fileHandler) fileAllowed(filePath string) bool {
 	ext = strings.TrimPrefix(ext, ".")
 
 	if h.config.ServePrecached && ext != "wad" {
-		if h.plugin.precachedFiles == nil {
-			return false
-		}
-
-		if _, ok := (*h.plugin.precachedFiles)[filePath]; !ok {
+		if !h.plugin.IsPrecached(filePath) {
 			return false
 		}
 	}
@@ -239,11 +242,7 @@ func (h *fileHandler) pathAllowed(filePath string) bool {
 	}
 
 	if h.config.ServePrecached {
-		if h.plugin.precachedFiles == nil {
-			return false
-		}
-
-		if _, ok := (*h.plugin.precachedFiles)[filePath]; !ok {
+		if !h.plugin.IsPrecached(filePath) {
 			return false
 		}
 	}
